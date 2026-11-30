@@ -1,0 +1,33 @@
+services:
+  kotag-guard:
+    build: .
+    image: kotag-guard:latest
+    ports:
+      - "8090:8090"
+    environment:
+      KOTAG_MODEL: ${KOTAG_MODEL:-gogamza/kotag-guard-0.8b}
+      KOTAG_REVISION: ${KOTAG_REVISION:-v1.0}
+      KOTAG_DEVICE: ${KOTAG_DEVICE:-auto}
+      KOTAG_UPSTREAM: ${KOTAG_UPSTREAM:-mock}
+      KOTAG_UPSTREAM_KEY: ${KOTAG_UPSTREAM_KEY:-}
+      KOTAG_MODE: ${KOTAG_MODE:-pseudonymize}
+      KOTAG_CONTEXT_MODE: ${KOTAG_CONTEXT_MODE:-assistant}
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    profiles: ["openwebui"]
+    depends_on:
+      - kotag-guard
+    ports:
+      - "3000:8080"
+    environment:
+      OPENAI_API_BASE_URL: http://kotag-guard:8090/v1
+      OPENAI_API_KEY: ${KOTAG_UPSTREAM_KEY:-sk-demo-key}
+    volumes:
+      - openwebui_data:/app/backend/data
+
+volumes:
+  hf_cache:
+  openwebui_data:

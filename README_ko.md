@@ -1,0 +1,197 @@
+# 🛡️ KoTag Guard
+
+> **언어:** [English (README.md)](README.md) | 한국어
+
+OpenAI·Claude·사내 LLM으로 프롬프트가 전달되기 전 로컬에서 **역사적 인물·공인·공개 지명**과 **고객·임직원 등 보호 대상 개인정보**를 문맥으로 구분해 고객 정보만 세션 일관 가명(`⟦NAME_1⟧`, `⟦ACCOUNT_1⟧`)으로 치환하고, **스트리밍 응답을 실시간으로 원래 값으로 복원**합니다.
+
+- **응답 품질을 해치지 않기 위해 위인명과 인명(고객 등)을 구분해서 지능적으로 마스킹합니다.**
+- **모델이 확률값만 출력하도록 튜닝했으며, 이 덕분에 내부적으로 토큰 출력 오류가 없어 시스템에 안정적입니다.**
+
+**2-Layer 하이브리드 탐지 엔진**: 결정적 **정규식·체크섬**(`< 1 ms`) + 공개 **[`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b) (`v1.0`)** 태거 모델(GPU `18 ms`).
+
+---
+
+## 동작 방식 (한눈에 보기)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 사용자 / 앱
+    participant G as KoTag Guard (로컬)
+    participant L as 외부 LLM API
+
+    rect rgba(34, 197, 94, 0.12)
+        Note over U,L: 사례 1 · 위인 / 공인 지식 질의 (응답 품질 보존)
+        U->>G: "이순신 장군의 명량해전 전략을 요약해줘"
+        Note over G: Assistant 모드 문맥 판별 -> 역사적 인물로 판단해 통과
+        G->>L: "이순신 장군의 명량해전 전략을 요약해줘"
+        L-->>G: "명량해전에서 이순신 장군은 울돌목의 조류를 활용해..."
+        G-->>U: 원문 그대로 정확한 LLM 답변 전달
+    end
+
+    rect rgba(91, 140, 255, 0.12)
+        Note over U,L: 사례 2 · 동명이인 고객 개인정보 (지능적 가명화 + 실시간 복원)
+        U->>G: "이순신 고객님(010-2345-6789), 신한은행 110-234-567890 환불 안내해줘"
+        Note over G: Layer 1 정규식 (<1ms): PHONE, ACCOUNT 탐지
+        Note over G: Layer 2 kotag-guard-0.8B (GPU 18ms): 고객 인명 탐지 -> 로컬 볼트 보관
+        G->>L: "⟦NAME_1⟧ 고객님(⟦PHONE_1⟧), ⟦ACCOUNT_1⟧ 환불 안내해줘"
+        L-->>G: SSE 스트림: "⟦NAME_1⟧님, ⟦ACCOUNT_1⟧ 환불 후 ⟦PHONE_1⟧로 안내드립니다."
+        Note over G: 청크 경계 분할까지 안전하게 실시간 원문 복원
+        G-->>U: "이순신님, 신한은행 110-234-567890 환불 후 010-2345-6789로 안내드립니다."
+    end
+```
+
+### 정책 모드별 동작 비교 (`X-PII-Mode` · `X-PII-Context-Mode`)
+
+| 설정 조합 | 사용자 입력 | 외부 LLM에 실제 전송되는 내용 | 사용자가 받는 최종 결과 |
+|---|---|---|---|
+| **`assistant` + `pseudonymize`** *(기본)* | `이순신 장군의 명량해전 전략을 요약해줘` | `이순신 장군의 명량해전 전략을 요약해줘` *(원문 통과)* | 위인/지명 맥락 손실 없는 **정확한 LLM 답변** |
+| **`assistant` + `pseudonymize`** *(동명이인 고객)* | `이순신 고객님(010-2345-6789) 신한은행 110-234-567890 환불` | `⟦NAME_1⟧ 고객님(⟦PHONE_1⟧) ⟦ACCOUNT_1⟧ 환불` | `이순신님, 신한은행 110-234-567890 환불 후 010-2345-6789...` *(실시간 원복)* |
+| **`strict` / `redact`** | `서울시 강남구 테헤란로 123, 이순신, minjun@example.com` | `[ADDRESS], [NAME], [EMAIL]` *(공인 포함 엄격 마스킹)* | `[ADDRESS], [NAME], [EMAIL]` *(영구 비식별화)* |
+| **`block`** | `운영 키 sk-proj-abc1234567890... 장애 로그 분석해줘` | **전송 차단 (0 bytes)** | `HTTP 422` (`blocked_types: ["API_KEY"]`) |
+
+---
+
+## 주요 기능
+
+- **2-Layer 문맥 인식 한국어 PII 탐지 (기본 Core 7종 + 확정형 2종)**
+  - **Layer 1 (`< 1 ms`, 결정적 탐지)**: 주민등록번호(`RRN`, 날짜 검증), 카드번호(`CARD`, Luhn 체크섬), 사업자등록번호(`BIZ_REG`, 검증번호), 전화번호(`PHONE`), 이메일(`EMAIL`), 계좌번호(`ACCOUNT`), API 키(`sk-`, `hf_`, `ghp_`, `AKIA`), 사용자 `denylist`
+  - **Layer 2 (`kotag-guard-0.8B v1.0`, HF Hub 자동 다운로드)**: 문맥에 따라 위인·공인·공개 랜드마크는 통과시키고 고객 인명(`NAME`), 개인 상세 주소(`ADDRESS`), 은행 결합 계좌(`ACCOUNT`)만 선별 탐지 (`assistant` 기본 / `strict` 전환 지원)
+- **OpenAI 호환 드롭인 프록시 (`/v1/chat/completions`, `/v1/models`)**
+  - TTL 및 최대 세션 LRU 정리 기능이 내장된 세션별 가명 볼트 (`X-PII-Session-Id`)
+  - 청크 경계에 걸친 가명 토큰(`"⟦NA"` + `"ME_1⟧"`)까지 무손실 **SSE 스트리밍 실시간 원복**
+  - 3가지 정책 모드: `pseudonymize` (가명화→원복), `redact` (`[TYPE]` 영구 삭제), `block` (`422` 전송 차단)
+- **Microsoft Presidio REST API 완벽 호환 (`/analyze`, `/anonymize`)**
+  - 기존 **LiteLLM**, **Dify**, LangChain 스택에서 영어 중심 Presidio 컨테이너 대신 URL만 바꿔 즉시 교체 가능
+- **제로 PII 감사 로그 (`/api/audit`) & 웹 플레이그라운드 (`GET /`)**
+  - 원문 개인정보는 저장하지 않고 유형 건수, 탐지 시간, SHA-256 지문만 기록
+
+---
+
+## 성능 평가 및 속도
+
+### 1. 위인·공인 vs 사적 개인정보 문맥 구분 평가 (`gogamza/kotag-guard-0.8b@v1.0`, 미학습 개체 분리 310건)
+
+| 평가 항목 | 지표 | `kotag-guard-0.8B` (`v1.0`) | 범용 `kotag-0.8B` (`v1.6`) |
+|---|---|---|---|
+| **미학습 위인·공인** (80건) | 정상 통과율 *(오탐 없음)* | **100.0%** (`0/80` 오탐) | 8.8% (`73/80` 오탐) |
+| **미학습 공개 지명·랜드마크** (40건) | 정상 통과율 *(오탐 없음)* | **100.0%** (`0/40` 오탐) | 75.0% (`10/40` 오탐) |
+| **동명이인 사적 PII (식별자 동반)** (40건) | Entity F1 / 문장 전체 정확도 | **0.996** / **97.5%** | 0.937 / 85.0% |
+| **동명이인 사적 인명 (식별자 없음)** (50건) | Entity F1 / 문장 전체 정확도 | **1.000** / **100.0%** | 0.952 / 98.0% |
+| **미학습 개인 상세 주소** (40건) | Entity F1 / 문장 전체 정확도 | **1.000** / **100.0%** | 0.741 / 75.0% |
+| **문맥 분류 (`choose`, Public vs Private)** (60건) | 분류 정확도 | **100.0%** (`60/60`) | 53.3% |
+
+### 2. 엄격 모드(`strict`) 한국어 PII 표준 평가 (`decoded(1.0)`)
+
+| 벤치마크 | 문장 전체 마스킹 | 문자 재현율 | Span F1 | 정상 문장 오탐률 (FPR) |
+|---|---|---|---|---|
+| **KDPII 대화체** (Core 7종, 4,873건) | **92.6%** | **98.4%** | **0.754** | **6.0%** |
+| **비정형 신규 표현** (196건) | **89.8%** | **98.7%** | **0.923** | — |
+| **KLUE-NER 인명 문장** (154건) | 68.8% | 76.2% | **0.819** | **6.5%** *(음성 미학습셋)* |
+
+> 실제 프록시에서는 Layer 1(`정규식 + 체크섬`)이 주민번호·Luhn 카드번호·사업자번호·전화번호·이메일·API 키를 먼저 결정적으로 처리하며, 도메인 특화 오탐은 `allowlist`와 `min_confidence`로 조정할 수 있습니다.
+
+### 3. 지연 시간 (단일 문장 기준)
+
+| 실행 구성 | 디바이스 | 지연 시간 | 비고 |
+|---|---|---|---|
+| **Layer 1 단독** (`--model none`) | CPU | **< 1 ms** | 정규식 + 체크섬 검증만 수행 |
+| **Layer 1 + `kotag-guard-0.8B v1.0`** | GPU (NVIDIA GB10) | **~18 ms** | 단일 순전파, 토큰 생성 0회 (생성형 `Qwen/Qwen3.5-0.8B` 586 ms 대비 33× 빠름) |
+| **Layer 1 + `kotag-guard-0.8B v1.0`** | CPU (ARM64 Docker) | **~500 ms** | `python:3.12-slim` 컨테이너 `/api/inspect` 실측 |
+
+---
+
+## 30초 빠른 시작
+
+### 1. 설치 (`pip`)
+
+```bash
+git clone https://github.com/haven-jeon/kotag-guard.git && cd kotag-guard
+
+# 전체 설치 (kotag-guard-0.8B v1.0 자동 다운로드 포함)
+pip install -e ".[ml]"
+
+# 초경량 Regex-only 설치 (PyTorch/GPU 불필요)
+pip install -e .
+```
+
+### 2. 서버 및 웹 플레이그라운드 실행
+
+```bash
+# 내장 Mock LLM + 웹 플레이그라운드 즉시 실행 (http://127.0.0.1:8090)
+kotag-guard serve
+
+# 실제 OpenAI API 연결
+export OPENAI_API_KEY="sk-..."
+kotag-guard serve \
+  --upstream https://api.openai.com/v1 \
+  --upstream-key "$OPENAI_API_KEY" \
+  --host 0.0.0.0 --port 8090
+
+# 터미널 단건 점검 (`--model none` 지정 시 Regex-only)
+kotag-guard inspect "김민준 고객님(010-2345-6789), 신한은행 110-234-567890 환불 요청"
+```
+
+### 3. Docker Compose (단독 또는 Open WebUI 연동)
+
+```bash
+# KoTag Guard 단독 실행
+docker compose up -d
+
+# KoTag Guard + Open WebUI 동시 실행 (http://127.0.0.1:3000)
+KOTAG_UPSTREAM=https://api.openai.com/v1 KOTAG_UPSTREAM_KEY=sk-... \
+  docker compose --profile openwebui up -d
+```
+
+---
+
+## 연동 가이드
+
+### OpenAI Python SDK (1줄 교체)
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8090/v1",
+    api_key="sk-your-openai-key",
+    default_headers={"X-PII-Session-Id": "cs-room-101", "X-PII-Mode": "pseudonymize"},
+)
+
+stream = client.chat.completions.create(
+    model="gpt-4o-mini",
+    stream=True,
+    messages=[{"role": "user", "content": "김민준 고객(010-2345-6789) 환불 계좌 신한은행 110-234-567890 안내 정리해줘"}],
+)
+```
+
+### LiteLLM 가드레일 연동 (Presidio 어댑터)
+
+[examples/litellm_config.yaml](examples/litellm_config.yaml) 설정과 함께 환경변수만 지정하면 LiteLLM이 KoTag Guard를 한국어 Presidio 백엔드로 사용합니다:
+
+```bash
+export PRESIDIO_ANALYZER_API_BASE="http://127.0.0.1:8090"
+export PRESIDIO_ANONYMIZER_API_BASE="http://127.0.0.1:8090"
+litellm --config examples/litellm_config.yaml --port 4000
+```
+
+추가 예제는 [examples/presidio_curl.sh](examples/presidio_curl.sh), [examples/openai_sdk_stream.py](examples/openai_sdk_stream.py)를 참고하세요.
+
+---
+
+## 환경 변수 (`kotag-guard serve`)
+
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `KOTAG_MODEL` | `gogamza/kotag-guard-0.8b` | HF Hub 모델 ID, 로컬 디렉토리 또는 `none` |
+| `KOTAG_REVISION` | `v1.0` | HF Hub 태그/리비전 |
+| `KOTAG_CONTEXT_MODE` | `assistant` | `assistant` (위인·공인 보존) 또는 `strict` (전체 마스킹) |
+| `KOTAG_DEVICE` | `auto` | `auto`, `cuda`, `mps`, `cpu` |
+| `KOTAG_UPSTREAM` | `mock` | `mock` 또는 OpenAI 호환 엔드포인트 URL |
+| `KOTAG_MODE` | `pseudonymize` | `pseudonymize`, `redact`, `block` |
+
+---
+
+## 라이선스
+
+[Apache License 2.0](LICENSE)으로 배포됩니다. 모델 가중치(`gogamza/kotag-guard-0.8b`) 역시 Hugging Face에서 Apache-2.0으로 공개되어 있습니다.

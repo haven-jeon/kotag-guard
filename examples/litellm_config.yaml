@@ -1,0 +1,30 @@
+# LiteLLM Proxy configuration using KoTag Guard's Presidio-compatible endpoints.
+# Run KoTag Guard first:
+#   kotag-guard serve --port 8090
+# Then set env vars before launching LiteLLM:
+#   export PRESIDIO_ANALYZER_API_BASE="http://127.0.0.1:8090"
+#   export PRESIDIO_ANONYMIZER_API_BASE="http://127.0.0.1:8090"
+#   litellm --config examples/litellm_config.yaml --port 4000
+
+model_list:
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+
+litellm_settings:
+  guardrails:
+    - guardrail_name: "kotag-korean-pii"
+      litellm_params:
+        guardrail: presidio
+        mode: "pre_call"
+        presidio_language: "ko"
+        pii_entities_config:
+          PERSON: "MASK"
+          PHONE_NUMBER: "MASK"
+          EMAIL_ADDRESS: "MASK"
+          KR_RRN: "BLOCK"
+          CREDIT_CARD: "BLOCK"
+          KR_BANK_ACCOUNT: "MASK"
+          LOCATION: "MASK"
+          API_KEY: "BLOCK"
