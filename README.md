@@ -50,18 +50,15 @@ sequenceDiagram
 | **`strict` / `redact`** | `서울시 강남구 테헤란로 123, 이순신, minjun@example.com` | `[ADDRESS], [NAME], [EMAIL]` *(strictly masked)* | `[ADDRESS], [NAME], [EMAIL]` *(permanently anonymized)* |
 | **`block`** | `운영 키 sk-proj-abc1234567890... 장애 로그 분석해줘` | **Not sent (0 bytes)** | `HTTP 422` (`blocked_types: ["API_KEY"]`) |
 
-### Inside the Model (Single Forward Pass · Per-Character Probabilities)
+### Inside the Pipeline (Layer 1 · Layer 2 · Session Vault · Live SSE Restore)
 
-Instead of generating JSON or rewritten text token by token, `kotag-guard-0.8B` reads the entire sentence first, echoes each character position, and computes every character's label probability distribution in **one forward pass**:
+Instead of generating JSON or rewritten text token by token, KoTag Guard combines **Layer 1** (deterministic Regex & Checksums) with **Layer 2** (`kotag-guard-0.8B` single-pass per-character probabilities), stores reversible mappings in a local `SessionVault`, and rehydrates SSE chunks in real time.
 
-```mermaid
-flowchart LR
-    A["1. Prompt + Full Input + Char Echo"] --> B["2. 1x Forward Pass (Qwen3.5-0.8B, 0 Tokens Generated)"]
-    B --> C["3. Readout Head + Softmax (Per-Char Probabilities)"]
-    C --> D["4. Span Decoding (Zero JSON / Format Errors)"]
-```
+![KoTag Guard 2-Layer Korean PII Guardrail Pipeline](assets/guard_pipeline.png)
 
-**Real measured probabilities (`gogamza/kotag-guard-0.8b@v1.0`, `assistant` mode)** — because the full sentence precedes the echoed characters, the exact same 3 characters `"이순신"` produce opposite probabilities depending on downstream context (`"장군의 명량해전"` vs. `"고객님 환불 요청"`):
+*Worked example (`gogamza/kotag-guard-0.8b@v1.0`, `assistant` mode): `"이순신 장군 책 주문한 이순신 고객(010-2345-6789) 신한은행 110-234-567890 환불"` (`52.7 ms` E2E).*
+
+**Isolated Sentence Probabilities** — because the full sentence precedes the echoed characters, the exact same 3 characters `"이순신"` produce opposite probabilities depending on downstream context (`"장군의 명량해전"` vs. `"고객님 환불 요청"`):
 
 - **Sentence A**: `"이순신 장군의 명량해전"` (*Admiral Yi Sun-sin's Battle of Myeongnyang*) → **0 spans (passed through untouched)**
 
