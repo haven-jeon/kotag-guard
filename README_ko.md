@@ -179,6 +179,33 @@ litellm --config examples/litellm_config.yaml --port 4000
 
 ---
 
+## 모델 계보 및 확장성
+
+`kotag-guard-0.8B`는 한국어 띄어쓰기 모델 **[PyKoSpacing](https://github.com/haven-jeon/PyKoSpacing)**에서 발전한 단일 순전파 태거 계열의 개인정보 보호 특화 모델입니다. `kotag-0.8B`를 PII 문맥 구분에 맞게 튜닝해 `kotag-guard-0.8B`를 만들었듯, Apache-2.0 오픈웨이트를 기반으로 **추가 튜닝을 통해 의료·정부·학교·법률 등 도메인별 민감정보 탐지를 보강**할 수 있습니다.
+
+```mermaid
+flowchart LR
+    A["PyKoSpacing v1 (한국어 띄어쓰기)"] -->|"띄어쓰기 강화 · 다중 태깅"| B["kotag-0.8B (범용 한국어 태거)"]
+    B -->|"PII · 위인/고객 구분 튜닝"| C["kotag-guard-0.8B (기본 가드레일)"]
+
+    subgraph Domains["추가 튜닝으로 도메인별 보강 가능"]
+        D1["의료 (환자·진료기록)"]
+        D2["정부 / 공공 (민원·행정)"]
+        D3["학교 / 교육 (학생·학사)"]
+        D4["법률 / 사내 기밀 (사건번호·코드명)"]
+    end
+
+    C -.-> D1
+    C -.-> D2
+    C -.-> D3
+    C -.-> D4
+```
+
+- 즉시 적용이 필요한 사내 용어·고유명사는 `denylist` / `allowlist`로 바로 반영할 수 있으며, 도메인 특화 탐지가 필요할 때는 Apache-2.0 오픈웨이트([`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b))를 자체 파인튜닝한 뒤 `--model /path/to/finetuned`로 교체해 사용할 수 있습니다.
+- 계보: [PyKoSpacing](https://github.com/haven-jeon/PyKoSpacing) → [`gogamza/kotag-0.8b`](https://huggingface.co/gogamza/kotag-0.8b) → [`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b)
+
+---
+
 ## 환경 변수 (`kotag-guard serve`)
 
 | 변수 | 기본값 | 설명 |

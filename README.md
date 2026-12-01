@@ -179,6 +179,33 @@ See [examples/presidio_curl.sh](examples/presidio_curl.sh) and [examples/openai_
 
 ---
 
+## Model Lineage & Extensibility
+
+`kotag-guard-0.8B` evolves from the Korean word-spacing model **[PyKoSpacing](https://github.com/haven-jeon/PyKoSpacing)** into a privacy-focused single-pass sequence tagger. Just as `kotag-guard-0.8B` was tuned from `kotag-0.8B` for contextual PII masking, teams can **further fine-tune the Apache-2.0 open weights to strengthen domain-specific coverage** across medical, government, education, legal, and internal enterprise workflows.
+
+```mermaid
+flowchart LR
+    A["PyKoSpacing v1 (Korean Word Spacing)"] -->|"Spacing upgrade & multi-task tagging"| B["kotag-0.8B (General Korean Tagger)"]
+    B -->|"Contextual PII & public-vs-private tuning"| C["kotag-guard-0.8B (Base Privacy Guardrail)"]
+
+    subgraph Domains["Extensible via Domain Fine-Tuning"]
+        D1["Medical (Patient & Clinical Records)"]
+        D2["Government / Public (Citizen & Admin)"]
+        D3["Education (Student & Academic)"]
+        D4["Legal / Internal Secrets (Case IDs & Codenames)"]
+    end
+
+    C -.-> D1
+    C -.-> D2
+    C -.-> D3
+    C -.-> D4
+```
+
+- Add organization-specific terms immediately via `denylist` / `allowlist`, or fine-tune the Apache-2.0 weights ([`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b)) on domain data and swap them in directly with `--model /path/to/finetuned`.
+- Lineage: [PyKoSpacing](https://github.com/haven-jeon/PyKoSpacing) → [`gogamza/kotag-0.8b`](https://huggingface.co/gogamza/kotag-0.8b) → [`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b)
+
+---
+
 ## Environment Variables (`kotag-guard serve`)
 
 | Variable | Default | Description |
