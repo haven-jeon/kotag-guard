@@ -50,6 +50,37 @@ sequenceDiagram
 | **`strict` / `redact`** | `서울시 강남구 테헤란로 123, 이순신, minjun@example.com` | `[ADDRESS], [NAME], [EMAIL]` *(strictly masked)* | `[ADDRESS], [NAME], [EMAIL]` *(permanently anonymized)* |
 | **`block`** | `운영 키 sk-proj-abc1234567890... 장애 로그 분석해줘` | **Not sent (0 bytes)** | `HTTP 422` (`blocked_types: ["API_KEY"]`) |
 
+### Inside the Model (Single Forward Pass · Per-Character Probabilities)
+
+Instead of generating JSON or rewritten text token by token, `kotag-guard-0.8B` reads the entire sentence first, echoes each character position, and computes every character's label probability distribution in **one forward pass**:
+
+```mermaid
+flowchart LR
+    A["1. Prompt + Full Input + Char Echo"] --> B["2. 1x Forward Pass (Qwen3.5-0.8B, 0 Tokens Generated)"]
+    B --> C["3. Readout Head + Softmax (Per-Char Probabilities)"]
+    C --> D["4. Span Decoding (Zero JSON / Format Errors)"]
+```
+
+**Real measured probabilities (`gogamza/kotag-guard-0.8b@v1.0`, `assistant` mode)** — because the full sentence precedes the echoed characters, the exact same 3 characters `"이순신"` produce opposite probabilities depending on downstream context (`"장군의 명량해전"` vs. `"고객님 환불 요청"`):
+
+- **Sentence A**: `"이순신 장군의 명량해전"` (*Admiral Yi Sun-sin's Battle of Myeongnyang*) → **0 spans (passed through untouched)**
+
+| Char | `이` | `순` | `신` | `장` | `군` | `의` | `명` | `량` | `해` | `전` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `P(O)` *(non-PII)* | **0.986** | **0.977** | **0.984** | 0.998 | 0.999 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| `P(NAME)` *(private)* | 0.014 | 0.023 | 0.015 | 0.002 | 0.002 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
+| **Label** | `O` | `O` | `O` | `O` | `O` | `O` | `O` | `O` | `O` | `O` |
+
+- **Sentence B**: `"이순신 고객님 환불 요청"` (*Customer Yi Sun-sin refund request*) → **`[('이순신', 'NAME')]` (`⟦NAME_1⟧ 고객님 환불 요청`)**
+
+| Char | `이` | `순` | `신` | `고` | `객` | `님` | `환` | `불` | `요` | `청` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `P(O)` *(non-PII)* | 0.001 | 0.000 | 0.001 | 0.997 | 0.997 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| `P(NAME)` *(private)* | **0.999** | **0.999** | **0.999** | 0.003 | 0.003 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
+| **Label** | **`NAME`** | **`NAME`** | **`NAME`** | `O` | `O` | `O` | `O` | `O` | `O` | `O` |
+
+> Because the model only outputs a fixed probability matrix over `{O, NAME, PHONE, ...}` with zero text generation, it completes in ~18 ms on GPU and structurally prevents JSON formatting errors or prompt-rewriting hallucinations.
+
 ---
 
 ## Key Features
