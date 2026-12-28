@@ -48,7 +48,9 @@ sequenceDiagram
 | **`assistant` + `pseudonymize`** *(기본)* | `이순신 장군의 명량해전 전략을 요약해줘` | `이순신 장군의 명량해전 전략을 요약해줘` *(원문 통과)* | 위인/지명 맥락 손실 없는 **정확한 LLM 답변** |
 | **`assistant` + `pseudonymize`** *(동명이인 고객)* | `이순신 고객님(010-2345-6789) 신한은행 110-234-567890 환불` | `⟦NAME_1⟧ 고객님(⟦PHONE_1⟧) ⟦ACCOUNT_1⟧ 환불` | `이순신님, 신한은행 110-234-567890 환불 후 010-2345-6789...` *(실시간 원복)* |
 | **`strict` / `redact`** | `서울시 강남구 테헤란로 123, 이순신, minjun@example.com` | `[ADDRESS], [NAME], [EMAIL]` *(공인 포함 엄격 마스킹)* | `[ADDRESS], [NAME], [EMAIL]` *(영구 비식별화)* |
-| **`block`** | `운영 키 sk-proj-abc1234567890... 장애 로그 분석해줘` | **전송 차단 (0 bytes)** | `HTTP 422` (`blocked_types: ["API_KEY"]`) |
+| **`block`** | `운영 키 sk-proj-abc1234567890... 장애 로그 분석해줘` | **전송 차단 (0 bytes)** | `HTTP 422` (`blocked_types: ["API_KEY"]`, `secret_providers`, `revoke_urls`) |
+| **`secret_policy=block`** *(기본, `pseudonymize` 모드여도 차단)* | `에러 로그: sk-ant-api03-... / AIzaSy...` | **전송 차단 (0 bytes)** | `HTTP 422` (`SessionVault` 미저장·미원복) |
+| **`secret_policy=redact`** *(`pseudonymize` 병행)* | `김민준 010-1234-5678, 키 sk-ant-api03-...` | `⟦NAME_1⟧ ⟦PHONE_1⟧, 키 [REDACTED:ANTHROPIC]` | 일반 PII는 실시간 원복, 시크릿은 영구 `[REDACTED:ANTHROPIC]` |
 
 ### 모델 내부 동작 원리 (Layer 1 · Layer 2 · 볼트 · SSE 원복 파이프라인)
 
@@ -215,6 +217,56 @@ export PRESIDIO_ANALYZER_API_BASE="http://127.0.0.1:8090"
 export PRESIDIO_ANONYMIZER_API_BASE="http://127.0.0.1:8090"
 litellm --config examples/litellm_config.yaml --port 4000
 ```
+
+### 코딩 에이전트 시크릿 유출 방어 (Claude Code · Gemini CLI · Codex CLI · Git)
+
+#### Claude Code (`POST /v1/messages` + 훅)
+
+```bash
+# 1. Anthropic 호환 프록시 실행
+kotag-guard serve --upstream https://api.anthropic.com --port 8090
+
+# 2. Claude Code 트래픽을 KoTag Guard로 라우팅
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8090"
+
+# 3. 훅 설정 JSON 출력 후 ~/.claude/settings.json 에 병합
+kotag-guard hook-config claude
+```
+
+생성된 훅은 `PreToolUse`, `UserPromptSubmit`, `PostToolUse`에서 `kotag-guard hook claude`를 실행해 `.env`, `~/.claude/.credentials.json`, `~/.aws/credentials`, SSH/PEM 키 접근 및 환경변수 덤프 명령을 차단합니다(종료 코드 `2`, `.env.example`·`*.pub`는 허용).
+
+#### Gemini CLI (`POST /v1beta/models/...` + 훅)
+
+```bash
+# 1. Gemini 호환 프록시 실행 (x-goog-api-key / ?key= 원문 미로깅 전달)
+kotag-guard serve --upstream https://generativelanguage.googleapis.com --port 8090
+# POST /v1beta/models/{model}:generateContent 및 :streamGenerateContent 프록시
+
+# 2. 훅 설정 JSON 출력 후 ~/.gemini/settings.json 에 병합
+kotag-guard hook-config gemini
+```
+
+#### Codex CLI (`POST /v1/responses`)
+
+```bash
+# 1. OpenAI Responses 호환 프록시 실행
+kotag-guard serve --upstream https://api.openai.com/v1 --port 8090
+
+# 2. Codex CLI / OpenAI SDK 연결 (SSE response.output_text.delta 실시간 원복)
+export OPENAI_BASE_URL="http://127.0.0.1:8090/v1"
+```
+
+#### Git `pre-commit` 훅
+
+`.git/hooks/pre-commit`으로 저장하고 `chmod +x .git/hooks/pre-commit`을 실행합니다:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+kotag-guard scan-git --staged
+```
+
+staged diff나 파일에서 시크릿·민감 경로가 탐지되면 원문 노출 없이 종료 코드 `1`로 커밋을 차단합니다.
 
 추가 예제는 [examples/presidio_curl.sh](examples/presidio_curl.sh), [examples/openai_sdk_stream.py](examples/openai_sdk_stream.py)를 참고하세요.
 

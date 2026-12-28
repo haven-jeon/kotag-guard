@@ -48,7 +48,9 @@ sequenceDiagram
 | **`assistant` + `pseudonymize`** *(default)* | `이순신 장군의 명량해전 전략을 요약해줘` | `이순신 장군의 명량해전 전략을 요약해줘` *(passed through)* | **Accurate answer** with full public-figure context |
 | **`assistant` + `pseudonymize`** *(same-name customer)* | `이순신 고객님(010-2345-6789) 신한은행 110-234-567890 환불` | `⟦NAME_1⟧ 고객님(⟦PHONE_1⟧) ⟦ACCOUNT_1⟧ 환불` | `이순신님, 신한은행 110-234-567890 환불 후 010-2345-6789...` *(restored live)* |
 | **`strict` / `redact`** | `서울시 강남구 테헤란로 123, 이순신, minjun@example.com` | `[ADDRESS], [NAME], [EMAIL]` *(strictly masked)* | `[ADDRESS], [NAME], [EMAIL]` *(permanently anonymized)* |
-| **`block`** | `운영 키 sk-proj-abc1234567890... 장애 로그 분석해줘` | **Not sent (0 bytes)** | `HTTP 422` (`blocked_types: ["API_KEY"]`) |
+| **`block`** | `운영 키 sk-proj-abc1234567890... 장애 로그 분석해줘` | **Not sent (0 bytes)** | `HTTP 422` (`blocked_types: ["API_KEY"]`, `secret_providers`, `revoke_urls`) |
+| **`secret_policy=block`** *(default, even in `pseudonymize`)* | `에러 로그: sk-ant-api03-... / AIzaSy...` | **Not sent (0 bytes)** | `HTTP 422` (never stored or rehydrated in `SessionVault`) |
+| **`secret_policy=redact`** *(with `pseudonymize`)* | `김민준 010-1234-5678, 키 sk-ant-api03-...` | `⟦NAME_1⟧ ⟦PHONE_1⟧, 키 [REDACTED:ANTHROPIC]` | PII restored live; secret permanently `[REDACTED:ANTHROPIC]` |
 
 ### Inside the Pipeline (Layer 1 · Layer 2 · Session Vault · Live SSE Restore)
 
@@ -215,6 +217,56 @@ export PRESIDIO_ANALYZER_API_BASE="http://127.0.0.1:8090"
 export PRESIDIO_ANONYMIZER_API_BASE="http://127.0.0.1:8090"
 litellm --config examples/litellm_config.yaml --port 4000
 ```
+
+### Coding-Agent Secret Leak Defense (Claude Code · Gemini CLI · Codex CLI · Git)
+
+#### Claude Code (`POST /v1/messages` + Hooks)
+
+```bash
+# 1. Start the Anthropic-compatible proxy
+kotag-guard serve --upstream https://api.anthropic.com --port 8090
+
+# 2. Point Claude Code at KoTag Guard
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8090"
+
+# 3. Print hook config JSON and merge into ~/.claude/settings.json
+kotag-guard hook-config claude
+```
+
+The generated hooks run `kotag-guard hook claude` on `PreToolUse`, `UserPromptSubmit`, and `PostToolUse`, blocking access to `.env`, `~/.claude/.credentials.json`, `~/.aws/credentials`, SSH/PEM keys, and env-dump commands (exit code `2`; safe templates like `.env.example` and `*.pub` are allowed).
+
+#### Gemini CLI (`POST /v1beta/models/...` + Hooks)
+
+```bash
+# 1. Start the Gemini-compatible proxy (forwards x-goog-api-key or ?key= without logging raw keys)
+kotag-guard serve --upstream https://generativelanguage.googleapis.com --port 8090
+# Proxies POST /v1beta/models/{model}:generateContent and :streamGenerateContent
+
+# 2. Print hook config JSON and merge into ~/.gemini/settings.json
+kotag-guard hook-config gemini
+```
+
+#### Codex CLI (`POST /v1/responses`)
+
+```bash
+# 1. Start the OpenAI Responses-compatible proxy
+kotag-guard serve --upstream https://api.openai.com/v1 --port 8090
+
+# 2. Point Codex CLI / OpenAI SDK at KoTag Guard (SSE response.output_text.delta rehydration)
+export OPENAI_BASE_URL="http://127.0.0.1:8090/v1"
+```
+
+#### Git `pre-commit` Hook
+
+Save as `.git/hooks/pre-commit` and run `chmod +x .git/hooks/pre-commit`:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+kotag-guard scan-git --staged
+```
+
+Exits with code `1` whenever staged diffs or files contain detected secrets or sensitive paths (without echoing raw secret values).
 
 See [examples/presidio_curl.sh](examples/presidio_curl.sh) and [examples/openai_sdk_stream.py](examples/openai_sdk_stream.py) for more examples.
 
