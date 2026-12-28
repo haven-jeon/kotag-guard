@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .detectors import PiiSpan
+from .secrets import SECRET_ENTITY_TYPES, mask_secret_hint
 
 
 def _fingerprint(text: str) -> str:
@@ -66,6 +67,8 @@ class AuditLogger:
                     "length": len(s.text),
                     "sha256_10": _fingerprint(s.text),
                     "confidence": round(s.confidence, 3),
+                    **({"detail": s.detail} if s.detail else {}),
+                    **({"hint": mask_secret_hint(s.text)} if s.entity_type in SECRET_ENTITY_TYPES else {}),
                 }
                 for s in spans
             ],

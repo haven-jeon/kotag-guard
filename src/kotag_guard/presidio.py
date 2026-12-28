@@ -16,6 +16,7 @@ KOTAG_TO_PRESIDIO: dict[str, str] = {
     "ACCOUNT": "KR_BANK_ACCOUNT",
     "ADDRESS": "LOCATION",
     "API_KEY": "API_KEY",
+    "PRIVATE_KEY": "PRIVATE_KEY",
     "BIZ_REG": "KR_BIZ_REG",
     "CUSTOM": "CUSTOM",
 }
@@ -70,11 +71,14 @@ def analyze_presidio(
             "score": round(float(sp.confidence), 4),
         }
         if return_decision_process:
-            item["analysis_explanation"] = {
+            expl: dict[str, Any] = {
                 "recognizer": f"kotag_guard.{sp.source}",
                 "original_score": round(float(sp.confidence), 4),
                 "kotag_type": sp.entity_type,
             }
+            if sp.detail:
+                expl["detail"] = sp.detail
+            item["analysis_explanation"] = expl
         results.append(item)
     return results
 

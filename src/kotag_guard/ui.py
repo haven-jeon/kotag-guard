@@ -110,7 +110,7 @@ PLAYGROUND_HTML = r"""<!doctype html>
 <div class="wrap">
   <header>
     <div class="title">
-      <h1>🛡️ KoTag Guard <span class="badge">Apache-2.0 · kotag-guard-0.8B v1.0</span></h1>
+      <h1>🛡️ KoTag Guard <span class="badge">Apache-2.0 · kotag-guard-0.8B v1.0.1</span></h1>
       <p class="sub">외부 LLM API 호출 전 로컬에서 한국어 개인정보를 지능적으로 마스킹(위인·공인 보존 / 고객 인명·계좌 가명화 <code>⟦TYPE_N⟧</code>)하고, 스트리밍 응답을 실시간 복원합니다.</p>
     </div>
     <div id="healthPill" class="status-pill">연결 확인 중...</div>
@@ -158,19 +158,28 @@ PLAYGROUND_HTML = r"""<!doctype html>
           </select>
         </div>
       </div>
-      <div class="row">
+        <div>
+          <label for="secretPolicySel">시크릿·API 키 정책 (Secret Policy)</label>
+          <select id="secretPolicySel" onchange="runInspectOnly()">
+            <option value="block" selected>block (가명화 모드여도 즉시 차단)</option>
+            <option value="redact">redact (볼트 미저장 영구 [REDACTED])</option>
+            <option value="follow_mode">follow_mode (일반 PII 모드 따름)</option>
+          </select>
+        </div>
         <div>
           <label for="allowInput">허용 목록 (Allowlist, 쉼표 구분)</label>
           <input id="allowInput" placeholder="예: 홍길동주식회사, 삼성전자" />
         </div>
-        <div>
+      </div>
+      <div class="row">
+        <div style="grid-column: span 2;">
           <label for="denyInput">강제 차단어 (Denylist, 쉼표 구분)</label>
           <input id="denyInput" placeholder="예: 프로젝트 아테나, 내부코드X" />
         </div>
       </div>
       <div style="font-size:11px;color:var(--muted);margin-top:6px;">
-        <span class="ent src-regex">Regex/체크섬</span> 주민번호·카드(Luhn)·전화·이메일·API키·사업자 &nbsp;|&nbsp;
-        <span class="ent src-kotag">kotag-guard-0.8B v1.0</span> 문맥 기반 한국어 인명·주소·계좌 (Core 7종)
+        <span class="ent src-regex">Regex/체크섬</span> 주민번호·카드(Luhn)·전화·이메일·API키(Claude/Gemini/Codex/GitHub/AWS)·PEM·사업자 &nbsp;|&nbsp;
+        <span class="ent src-kotag">kotag-guard-0.8B v1.0.1</span> 문맥 기반 한국어 인명·주소·계좌 (Core 7종)
       </div>
     </div>
   </section>
@@ -224,7 +233,7 @@ const SAMPLES = {
   finance: "김민준 고객님(010-2345-6789) 환불 건 확인 부탁드립니다. 입금 계좌는 신한은행 110-234-567890이고, 이메일은 minjun.kim@example.co.kr입니다. 다음 주에 이 문장 요약해서 답장 초안 작성해 주세요.",
   medical: "서울시 강남구 테헤란로 123에 거주하시는 이서연 환자분 외래 경과 정리해줘. 보호자 박철수 님 연락처는 010-8765-4321입니다.",
   legal: "의뢰인 정우성 씨의 사건 관련하여 상대방 최영희(02-555-1234, 경기도 성남시 분당구 정자동 178) 측에 발송할 내용증명 초안을 정리해줘.",
-  secret: "장애 로그 공유 전 검토: 담당자 강민수, 운영 키 sk-proj-abc1234567890defghijklmno, 주민번호 900101-1234567 포함됨. 안전하게 처리해줘.",
+  secret: "장애 로그 공유 전 검토: 담당자 강민수\nANTHROPIC_API_KEY=sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\nGEMINI_API_KEY=AIzaSyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q\nOPENAI_API_KEY=sk-proj-abc1234567890defghijklmno\nGH=ghp_1234567890abcdef1234567890abcdef",
   public: "이순신 장군의 명량해전 전략과 세종대왕의 훈민정음 창제 배경을 비교해줘.",
   homonym: "이순신 고객님(010-2345-6789) 신한은행 110-234-567890 환불 안내해줘. 어제 친구 정우성이랑 강남역에서 저녁 먹었어."
 };
@@ -277,6 +286,7 @@ function currentPolicy() {
   return {
     mode: document.getElementById("modeSel").value,
     context_mode: document.getElementById("contextModeSel").value,
+    secret_policy: document.getElementById("secretPolicySel").value,
     allowlist: splitCsv(document.getElementById("allowInput").value),
     denylist: splitCsv(document.getElementById("denyInput").value),
     session_id: sessionId
@@ -298,8 +308,10 @@ function applyInspectResult(text, data) {
   document.getElementById("detectBox").innerHTML = renderDetected(text, data.spans);
   const sanBox = document.getElementById("sanitizedBox");
   sanBox.className = data.blocked ? "box blocked-box" : "box";
+  const revokeKeys = Object.keys(data.revoke_urls || {});
+  const revokeNote = revokeKeys.length ? ` · 폐기 안내: ${revokeKeys.join(", ")}` : "";
   sanBox.innerHTML = data.blocked
-    ? `⛔ 외부 LLM 전송 차단됨 (Blocked)\n차단 대상 고위험 유형: ${data.blocked_types.join(", ")}\n\n내부 마스킹 미리보기:\n${data.transformed}`
+    ? `⛔ 외부 LLM 전송 차단됨 (Blocked)\n차단 대상 고위험 유형: ${data.blocked_types.join(", ")}${revokeNote}\n\n내부 마스킹 미리보기:\n${escapeHtml(data.transformed)}`
     : renderSanitized(data.transformed, false);
   document.getElementById("spanCountBadge").textContent = `${data.spans.length}건 탐지`;
   document.getElementById("latencyBadge").textContent = `로컬 탐지 ${data.detect_ms.toFixed(1)} ms`;
@@ -339,7 +351,8 @@ async function runDemo() {
         "Content-Type": "application/json",
         "X-PII-Session-Id": sessionId,
         "X-PII-Mode": pol.mode,
-        "X-PII-Context-Mode": pol.context_mode
+        "X-PII-Context-Mode": pol.context_mode,
+        "X-PII-Secret-Policy": pol.secret_policy
       },
       body: JSON.stringify({
         model: "gpt-4o-mini",
@@ -437,6 +450,9 @@ stream = client.chat.completions.create(
   const h = await fetch("/health").then(r => r.json());
   if (h.policy && h.policy.context_mode) {
     document.getElementById("contextModeSel").value = h.policy.context_mode;
+  }
+  if (h.policy && h.policy.secret_policy) {
+    document.getElementById("secretPolicySel").value = h.policy.secret_policy;
   }
   const pill = document.getElementById("healthPill");
   pill.className = h.ok ? "status-pill ok" : "status-pill";

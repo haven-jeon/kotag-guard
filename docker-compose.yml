@@ -6,12 +6,13 @@ services:
       - "8090:8090"
     environment:
       KOTAG_MODEL: ${KOTAG_MODEL:-gogamza/kotag-guard-0.8b}
-      KOTAG_REVISION: ${KOTAG_REVISION:-v1.0}
+      KOTAG_REVISION: ${KOTAG_REVISION:-v1.0.1}
       KOTAG_DEVICE: ${KOTAG_DEVICE:-auto}
       KOTAG_UPSTREAM: ${KOTAG_UPSTREAM:-mock}
       KOTAG_UPSTREAM_KEY: ${KOTAG_UPSTREAM_KEY:-}
       KOTAG_MODE: ${KOTAG_MODE:-pseudonymize}
       KOTAG_CONTEXT_MODE: ${KOTAG_CONTEXT_MODE:-assistant}
+      KOTAG_SECRET_POLICY: ${KOTAG_SECRET_POLICY:-block}
     volumes:
       - hf_cache:/root/.cache/huggingface
 

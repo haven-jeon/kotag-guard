@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import re
 import sys
@@ -10,6 +11,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+
+from .secrets import detect_secrets
 
 CORE_TYPES: dict[str, str] = {
     "NAME": "사람 이름",
@@ -33,6 +36,7 @@ GUARD_CORE_TYPES: dict[str, str] = {
 
 EXTRA_REGEX_TYPES: dict[str, str] = {
     "API_KEY": "API 키·시크릿",
+    "PRIVATE_KEY": "개인키·인증서",
     "BIZ_REG": "사업자등록번호",
 }
 
@@ -62,16 +66,18 @@ class PiiSpan:
     entity_type: str
     source: Literal["regex", "kotag", "denylist"]
     confidence: float
+    detail: str | None = None
 
 
 @dataclass
 class PolicyConfig:
-    """Configurable PII protection policy (Core 7 + Regex)."""
+    """Configurable PII protection policy (Core 7 + Regex + Secrets)."""
 
     mode: Literal["pseudonymize", "redact", "block"] = "pseudonymize"
     context_mode: Literal["assistant", "strict"] = "assistant"
     types: list[str] | None = None
-    block_types: list[str] = field(default_factory=lambda: ["RRN", "CARD", "API_KEY"])
+    block_types: list[str] = field(default_factory=lambda: ["RRN", "CARD", "API_KEY", "PRIVATE_KEY"])
+    secret_policy: Literal["block", "redact", "follow_mode"] = "block"
     allowlist: list[str] = field(default_factory=list)
     denylist: list[str] = field(default_factory=list)
     min_confidence: float = 0.50
@@ -119,16 +125,8 @@ def _valid_kr_biz_reg(digits: str) -> bool:
 
 
 class RegexDetector:
-    """Layer 1: Deterministic regex & checksum PII detector."""
+    """Layer 1: Deterministic regex, checksum, and secret detector."""
 
-    _API_KEY_RE = re.compile(
-        r"(?<![A-Za-z0-9_-])("
-        r"sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}|"
-        r"hf_[A-Za-z0-9]{20,}|"
-        r"gh[pousr]_[A-Za-z0-9]{20,}|"
-        r"AKIA[0-9A-Z]{16}"
-        r")(?![A-Za-z0-9_-])"
-    )
     _RRN_RE = re.compile(r"(?<!\d)(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[-\s]?([1-8]\d{6})(?!\d)")
     _CARD_RE = re.compile(r"(?<!\d)(\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{3,4})(?!\d)")
     _BIZ_REG_RE = re.compile(r"(?<!\d)(\d{3}-\d{2}-\d{5})(?!\d)")
@@ -159,9 +157,8 @@ class RegexDetector:
                 for m in re.finditer(re.escape(term), text):
                     spans.append(PiiSpan(m.start(), m.end(), m.group(0), "CUSTOM", "denylist", 1.0))
 
-        if "API_KEY" in enabled_types:
-            for m in self._API_KEY_RE.finditer(text):
-                spans.append(PiiSpan(m.start(), m.end(), m.group(0), "API_KEY", "regex", 1.0))
+        if "API_KEY" in enabled_types or "PRIVATE_KEY" in enabled_types:
+            spans.extend(detect_secrets(text, enabled_types))
 
         if "RRN" in enabled_types:
             for m in self._RRN_RE.finditer(text):
@@ -238,6 +235,26 @@ def _chunk_text_with_offsets(text: str, max_chars: int = 360) -> list[tuple[int,
     return chunks
 
 
+def _build_chunk_contexts(
+    chunks: list[tuple[int, str]],
+    head_chars: int = 90,
+    tail_chars: int = 90,
+) -> list[dict[str, str] | None]:
+    """Attach a concise summary of the preceding chunk as Context so split entities keep disambiguation cues."""
+    contexts: list[dict[str, str] | None] = [None]
+    for i in range(1, len(chunks)):
+        prev = chunks[i - 1][1].strip()
+        if not prev:
+            contexts.append(None)
+            continue
+        if len(prev) <= head_chars + tail_chars + 10:
+            summary = prev
+        else:
+            summary = f"{prev[:head_chars].rstrip()} ... {prev[-tail_chars:].lstrip()}"
+        contexts.append({"이전 문맥": summary})
+    return contexts
+
+
 def _resolve_device(device: str | None) -> str:
     if device and device != "auto":
         return device
@@ -257,7 +274,7 @@ class KotagDetector:
     def __init__(
         self,
         model_id: str | Path = "gogamza/kotag-guard-0.8b",
-        revision: str | None = "v1.0",
+        revision: str | None = "v1.0.1",
         device: str | None = "auto",
         dtype: str | None = None,
         threads: int | None = None,
@@ -308,12 +325,16 @@ class KotagDetector:
             kotag_py = model_dir / "kotag.py"
             if not kotag_py.is_file():
                 raise FileNotFoundError(f"kotag.py not found in resolved model directory: {model_dir}")
-            spec = importlib.util.spec_from_file_location("kotag_hf", kotag_py)
-            if spec is None or spec.loader is None:
-                raise RuntimeError(f"Failed to load module spec from {kotag_py}")
-            module = importlib.util.module_from_spec(spec)
-            sys.modules["kotag_hf"] = module
-            spec.loader.exec_module(module)
+            mod_hash = hashlib.sha1(str(model_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+            mod_name = f"kotag_hf_{mod_hash}"
+            module = sys.modules.get(mod_name)
+            if module is None:
+                spec = importlib.util.spec_from_file_location(mod_name, kotag_py)
+                if spec is None or spec.loader is None:
+                    raise RuntimeError(f"Failed to load module spec from {kotag_py}")
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = module
+                spec.loader.exec_module(module)
             dev = _resolve_device(self.device)
             dtype = self.dtype or ("bfloat16" if dev == "cpu" else None)
             self._resolved_dir = model_dir
@@ -369,13 +390,18 @@ class KotagDetector:
             return []
         question = self.build_question(ask_types, context_mode=context_mode)
         chunks = _chunk_text_with_offsets(text, max_chars=360)
+        tag_kwargs: dict[str, Any] = {
+            "token_budget": self.token_budget,
+            "prefix_cache": True,
+        }
+        if len(chunks) > 1:
+            tag_kwargs["contexts"] = _build_chunk_contexts(chunks)
         tagger = self._ensure_loaded()
         with self._lock:
             results = tagger.tag(
                 [chunk for _, chunk in chunks],
                 question,
-                token_budget=self.token_budget,
-                prefix_cache=True,
+                **tag_kwargs,
             )
 
         spans: list[PiiSpan] = []

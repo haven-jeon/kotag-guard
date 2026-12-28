@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .detectors import HybridPiiDetector, PiiSpan, PolicyConfig
+from .secrets import PROVIDER_REVOKE_URLS, SECRET_ENTITY_TYPES
 
 PLACEHOLDER_OPEN = "⟦"
 PLACEHOLDER_CLOSE = "⟧"
@@ -99,12 +100,42 @@ class ProcessResult:
     detect_ms: float
 
 
+def collect_revoke_urls(spans: list[PiiSpan]) -> dict[str, str]:
+    """Return provider revoke URLs for detected secret spans."""
+    urls: dict[str, str] = {}
+    for sp in spans:
+        if sp.entity_type in SECRET_ENTITY_TYPES and sp.detail:
+            url = PROVIDER_REVOKE_URLS.get(sp.detail)
+            if url:
+                urls[sp.detail] = url
+    return urls
+
+
+def _redact_label(sp: PiiSpan) -> str:
+    if sp.entity_type in SECRET_ENTITY_TYPES:
+        tag = sp.detail.upper() if sp.detail else sp.entity_type
+        return f"[REDACTED:{tag}]"
+    return f"[{sp.entity_type}]"
+
+
+def _blocked_types_for_spans(spans: list[PiiSpan], policy: PolicyConfig) -> list[str]:
+    blocked: set[str] = set()
+    block_set = set(policy.block_types)
+    for sp in spans:
+        if sp.entity_type in SECRET_ENTITY_TYPES and policy.secret_policy == "block":
+            blocked.add(sp.entity_type)
+        elif policy.mode == "block" and (not block_set or sp.entity_type in block_set):
+            blocked.add(sp.entity_type)
+    return sorted(blocked)
+
+
 def _apply_spans(
     text: str,
     spans: list[PiiSpan],
     mode: str,
     vault: SessionVault,
     session_id: str,
+    secret_policy: str = "block",
 ) -> str:
     if not spans:
         return text
@@ -112,8 +143,11 @@ def _apply_spans(
     last = 0
     for sp in spans:
         parts.append(text[last:sp.start])
-        if mode == "redact":
-            parts.append(f"[{sp.entity_type}]")
+        is_secret = sp.entity_type in SECRET_ENTITY_TYPES
+        if is_secret and secret_policy != "follow_mode":
+            parts.append(_redact_label(sp))
+        elif mode == "redact":
+            parts.append(_redact_label(sp))
         else:
             parts.append(vault.assign(session_id, sp.entity_type, sp.text))
         last = sp.end
@@ -170,6 +204,57 @@ class PiiProcessor:
         self.detector = detector
         self.vault = vault or SessionVault()
 
+    def _process_str(
+        self,
+        text: str,
+        policy: PolicyConfig,
+        sid: str,
+        all_spans: list[PiiSpan],
+        blocked_types_set: set[str],
+    ) -> tuple[str, float]:
+        if not text:
+            return text, 0.0
+        spans, ms = self.detector.detect(text, policy)
+        all_spans.extend(spans)
+        blocked_types_set.update(_blocked_types_for_spans(spans, policy))
+        effective_mode = "redact" if policy.mode == "block" else policy.mode
+        transformed = _apply_spans(
+            text,
+            spans,
+            effective_mode,
+            self.vault,
+            sid,
+            secret_policy=policy.secret_policy,
+        )
+        return transformed, ms
+
+    def _process_value(
+        self,
+        value: Any,
+        policy: PolicyConfig,
+        sid: str,
+        all_spans: list[PiiSpan],
+        blocked_types_set: set[str],
+    ) -> tuple[Any, float]:
+        if isinstance(value, str):
+            return self._process_str(value, policy, sid, all_spans, blocked_types_set)
+        total_ms = 0.0
+        if isinstance(value, list):
+            out_list = []
+            for item in value:
+                new_item, ms = self._process_value(item, policy, sid, all_spans, blocked_types_set)
+                total_ms += ms
+                out_list.append(new_item)
+            return out_list, total_ms
+        if isinstance(value, dict):
+            out_dict: dict[str, Any] = {}
+            for k, v in value.items():
+                new_v, ms = self._process_value(v, policy, sid, all_spans, blocked_types_set)
+                total_ms += ms
+                out_dict[k] = new_v
+            return out_dict, total_ms
+        return value, 0.0
+
     def process_text(
         self,
         text: str,
@@ -178,13 +263,17 @@ class PiiProcessor:
     ) -> ProcessResult:
         sid = session_id or f"req-{uuid.uuid4().hex[:12]}"
         spans, detect_ms = self.detector.detect(text, policy)
-        block_set = set(policy.block_types)
-        blocked_types = sorted({s.entity_type for s in spans if policy.mode == "block" and s.entity_type in block_set})
-        if policy.mode == "block" and not block_set and spans:
-            blocked_types = sorted({s.entity_type for s in spans})
+        blocked_types = _blocked_types_for_spans(spans, policy)
         blocked = bool(blocked_types)
 
-        transformed = _apply_spans(text, spans, "redact" if blocked else policy.mode, self.vault, sid)
+        transformed = _apply_spans(
+            text,
+            spans,
+            "redact" if (blocked or policy.mode == "block") else policy.mode,
+            self.vault,
+            sid,
+            secret_policy=policy.secret_policy,
+        )
         mapping = self.vault.get_mapping(sid) if policy.mode == "pseudonymize" and not blocked else {}
         return ProcessResult(
             original=text,
@@ -207,47 +296,196 @@ class PiiProcessor:
         all_spans: list[PiiSpan] = []
         total_detect_ms = 0.0
         blocked_types_set: set[str] = set()
-        block_set = set(policy.block_types)
 
         for msg in messages:
             cloned = copy.deepcopy(msg)
             content = cloned.get("content")
             if isinstance(content, str) and content:
-                spans, ms = self.detector.detect(content, policy)
+                cloned["content"], ms = self._process_str(content, policy, sid, all_spans, blocked_types_set)
                 total_detect_ms += ms
-                all_spans.extend(spans)
-                if policy.mode == "block":
-                    for s in spans:
-                        if not block_set or s.entity_type in block_set:
-                            blocked_types_set.add(s.entity_type)
-                cloned["content"] = _apply_spans(
-                    content,
-                    spans,
-                    "redact" if policy.mode == "block" else policy.mode,
-                    self.vault,
-                    sid,
-                )
             elif isinstance(content, list):
                 for part in content:
                     if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-                        t = part["text"]
-                        spans, ms = self.detector.detect(t, policy)
+                        part["text"], ms = self._process_str(part["text"], policy, sid, all_spans, blocked_types_set)
                         total_detect_ms += ms
-                        all_spans.extend(spans)
-                        if policy.mode == "block":
-                            for s in spans:
-                                if not block_set or s.entity_type in block_set:
-                                    blocked_types_set.add(s.entity_type)
-                        part["text"] = _apply_spans(
-                            t,
-                            spans,
-                            "redact" if policy.mode == "block" else policy.mode,
-                            self.vault,
-                            sid,
-                        )
+
+            tool_calls = cloned.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function")
+                        if isinstance(fn, dict) and "arguments" in fn:
+                            fn["arguments"], ms = self._process_value(
+                                fn["arguments"], policy, sid, all_spans, blocked_types_set
+                            )
+                            total_detect_ms += ms
+
+            func_call = cloned.get("function_call")
+            if isinstance(func_call, dict) and "arguments" in func_call:
+                func_call["arguments"], ms = self._process_value(
+                    func_call["arguments"], policy, sid, all_spans, blocked_types_set
+                )
+                total_detect_ms += ms
+
             out_messages.append(cloned)
 
         blocked_types = sorted(blocked_types_set)
         blocked = bool(blocked_types)
         mapping = self.vault.get_mapping(sid) if policy.mode == "pseudonymize" and not blocked else {}
         return out_messages, all_spans, mapping, blocked, blocked_types, round(total_detect_ms, 2)
+
+    def process_anthropic_payload(
+        self,
+        body: dict[str, Any],
+        policy: PolicyConfig,
+        session_id: str | None = None,
+    ) -> tuple[dict[str, Any], list[PiiSpan], dict[str, str], bool, list[str], float]:
+        """Sanitize an Anthropic /v1/messages request body (system, messages, tool_use, tool_result)."""
+        sid = session_id or f"req-{uuid.uuid4().hex[:12]}"
+        cloned = copy.deepcopy(body)
+        all_spans: list[PiiSpan] = []
+        total_detect_ms = 0.0
+        blocked_types_set: set[str] = set()
+
+        def _process_blocks(blocks: Any) -> Any:
+            nonlocal total_detect_ms
+            if isinstance(blocks, str):
+                new_t, ms = self._process_str(blocks, policy, sid, all_spans, blocked_types_set)
+                total_detect_ms += ms
+                return new_t
+            if not isinstance(blocks, list):
+                return blocks
+            for blk in blocks:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "text" and isinstance(blk.get("text"), str):
+                    blk["text"], ms = self._process_str(blk["text"], policy, sid, all_spans, blocked_types_set)
+                    total_detect_ms += ms
+                elif btype == "tool_use" and "input" in blk:
+                    blk["input"], ms = self._process_value(blk["input"], policy, sid, all_spans, blocked_types_set)
+                    total_detect_ms += ms
+                elif btype == "tool_result" and "content" in blk:
+                    blk["content"] = _process_blocks(blk["content"])
+            return blocks
+
+        if "system" in cloned:
+            cloned["system"] = _process_blocks(cloned["system"])
+
+        messages = cloned.get("messages")
+        if isinstance(messages, list):
+            for msg in messages:
+                if isinstance(msg, dict) and "content" in msg:
+                    msg["content"] = _process_blocks(msg["content"])
+
+        blocked_types = sorted(blocked_types_set)
+        blocked = bool(blocked_types)
+        mapping = self.vault.get_mapping(sid) if policy.mode == "pseudonymize" and not blocked else {}
+        return cloned, all_spans, mapping, blocked, blocked_types, round(total_detect_ms, 2)
+
+    def process_responses_payload(
+        self,
+        body: dict[str, Any],
+        policy: PolicyConfig,
+        session_id: str | None = None,
+    ) -> tuple[dict[str, Any], list[PiiSpan], dict[str, str], bool, list[str], float]:
+        """Sanitize an OpenAI Responses /v1/responses request body (instructions, input)."""
+        sid = session_id or f"req-{uuid.uuid4().hex[:12]}"
+        cloned = copy.deepcopy(body)
+        all_spans: list[PiiSpan] = []
+        total_detect_ms = 0.0
+        blocked_types_set: set[str] = set()
+
+        if isinstance(cloned.get("instructions"), str):
+            cloned["instructions"], ms = self._process_str(
+                cloned["instructions"], policy, sid, all_spans, blocked_types_set
+            )
+            total_detect_ms += ms
+
+        inp = cloned.get("input")
+        if isinstance(inp, str):
+            cloned["input"], ms = self._process_str(inp, policy, sid, all_spans, blocked_types_set)
+            total_detect_ms += ms
+        elif isinstance(inp, list):
+            for idx, item in enumerate(inp):
+                if isinstance(item, str):
+                    inp[idx], ms = self._process_str(item, policy, sid, all_spans, blocked_types_set)
+                    total_detect_ms += ms
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                itype = item.get("type")
+                if itype == "function_call" and "arguments" in item:
+                    item["arguments"], ms = self._process_value(
+                        item["arguments"], policy, sid, all_spans, blocked_types_set
+                    )
+                    total_detect_ms += ms
+                elif itype == "function_call_output" and "output" in item:
+                    item["output"], ms = self._process_value(
+                        item["output"], policy, sid, all_spans, blocked_types_set
+                    )
+                    total_detect_ms += ms
+                elif "content" in item:
+                    content = item["content"]
+                    if isinstance(content, str):
+                        item["content"], ms = self._process_str(content, policy, sid, all_spans, blocked_types_set)
+                        total_detect_ms += ms
+                    elif isinstance(content, list):
+                        for part in content:
+                            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                                part["text"], ms = self._process_str(
+                                    part["text"], policy, sid, all_spans, blocked_types_set
+                                )
+                                total_detect_ms += ms
+
+        blocked_types = sorted(blocked_types_set)
+        blocked = bool(blocked_types)
+        mapping = self.vault.get_mapping(sid) if policy.mode == "pseudonymize" and not blocked else {}
+        return cloned, all_spans, mapping, blocked, blocked_types, round(total_detect_ms, 2)
+
+    def process_gemini_payload(
+        self,
+        body: dict[str, Any],
+        policy: PolicyConfig,
+        session_id: str | None = None,
+    ) -> tuple[dict[str, Any], list[PiiSpan], dict[str, str], bool, list[str], float]:
+        """Sanitize a Google Gemini generateContent request body (systemInstruction, contents)."""
+        sid = session_id or f"req-{uuid.uuid4().hex[:12]}"
+        cloned = copy.deepcopy(body)
+        all_spans: list[PiiSpan] = []
+        total_detect_ms = 0.0
+        blocked_types_set: set[str] = set()
+
+        def _process_parts(parts: Any) -> None:
+            nonlocal total_detect_ms
+            if not isinstance(parts, list):
+                return
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                if isinstance(part.get("text"), str):
+                    part["text"], ms = self._process_str(part["text"], policy, sid, all_spans, blocked_types_set)
+                    total_detect_ms += ms
+                fc = part.get("functionCall")
+                if isinstance(fc, dict) and "args" in fc:
+                    fc["args"], ms = self._process_value(fc["args"], policy, sid, all_spans, blocked_types_set)
+                    total_detect_ms += ms
+                fr = part.get("functionResponse")
+                if isinstance(fr, dict) and "response" in fr:
+                    fr["response"], ms = self._process_value(fr["response"], policy, sid, all_spans, blocked_types_set)
+                    total_detect_ms += ms
+
+        sys_inst = cloned.get("systemInstruction") or cloned.get("system_instruction")
+        if isinstance(sys_inst, dict):
+            _process_parts(sys_inst.get("parts"))
+
+        contents = cloned.get("contents")
+        if isinstance(contents, list):
+            for item in contents:
+                if isinstance(item, dict):
+                    _process_parts(item.get("parts"))
+
+        blocked_types = sorted(blocked_types_set)
+        blocked = bool(blocked_types)
+        mapping = self.vault.get_mapping(sid) if policy.mode == "pseudonymize" and not blocked else {}
+        return cloned, all_spans, mapping, blocked, blocked_types, round(total_detect_ms, 2)

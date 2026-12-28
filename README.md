@@ -7,7 +7,7 @@ Intercepts prompts locally *before* they reach OpenAI, Claude, or internal LLMs 
 - **Preserves LLM answer quality by intelligently distinguishing public/historical figures from private customer names.**
 - **Tuned to output per-character probabilities only (zero text generation), eliminating token/formatting errors for rock-solid system stability.**
 
-**2-Layer Hybrid Engine**: deterministic **Regex + Checksums** (`< 1 ms`) + public **[`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b) (`v1.0`)** tagger model (GPU `18 ms`).
+**2-Layer Hybrid Engine**: deterministic **Regex + Checksums + Secret Scanner** (`< 1 ms`) + public **[`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b) (`v1.0.1`, vision-stripped `1.5 GB`, LRU prefix cache)** tagger model (GPU `18 ms`).
 
 ---
 
@@ -82,13 +82,22 @@ Instead of generating JSON or rewritten text token by token, KoTag Guard combine
 
 ## Key Features
 
-- **2-Layer Context-Aware Korean PII Detection (Core 7 + 2 Regex Types)**
-  - **Layer 1 (`< 1 ms`, deterministic)**: Resident Registration Number (`RRN`, date validation), Credit Card (`CARD`, Luhn checksum), Business Registration Number (`BIZ_REG`, KR checksum), Phone (`PHONE`), Email (`EMAIL`), Bank Account (`ACCOUNT`), API Keys & Secrets (`sk-`, `hf_`, `ghp_`, `AKIA`), and custom `denylist`.
-  - **Layer 2 (`kotag-guard-0.8B v1.0`, auto-downloaded from HF Hub)**: Distinguishes historical/public figures & landmarks from private customer names (`NAME`), private residential addresses (`ADDRESS`), and bank-context accounts (`ACCOUNT`) (`assistant` default / `strict` toggle).
-- **OpenAI-Compatible Drop-in Proxy (`/v1/chat/completions`, `/v1/models`)**
+- **2-Layer Context-Aware Korean PII & Secret Leak Defense (Core 7 + Regex + Secret Types)**
+  - **Layer 1 (`< 1 ms`, deterministic)**: Resident Registration Number (`RRN`, date validation), Credit Card (`CARD`, Luhn checksum), Business Registration Number (`BIZ_REG`, KR checksum), Phone (`PHONE`), Email (`EMAIL`), Bank Account (`ACCOUNT`), **API Keys & Secrets** (Claude `sk-ant-*`, Gemini `AIza*` / `ya29.*`, OpenAI/Codex `sk-proj-*` / `sk-svcacct-*` / JWT, OpenRouter, xAI, Groq, Perplexity, Hugging Face, GitHub `ghp_*` / `github_pat_*`, AWS `AKIA`/`ASIA`, Slack, Stripe, npm, PyPI, DB URI passwords, auth headers, contextual `.env`/JSON/YAML assignments), **PEM private keys** (`PRIVATE_KEY`), and custom `denylist`.
+  - **Irreversible Secret Policy (`KOTAG_SECRET_POLICY=block`)**: Secrets are **blocked even in `pseudonymize` mode** (HTTP `422` with `secret_providers` & `revoke_urls`) and never stored or rehydrated in `SessionVault` unless explicitly set to `follow_mode`.
+  - **Layer 2 (`kotag-guard-0.8B v1.0.1`, auto-downloaded from HF Hub)**: Vision-stripped `1.5 GB` text-only checkpoint (`qwen3_5_text`, lossless full `248,077` vocab, LRU multi-task prefix cache, cross-chunk `Context:` propagation). Distinguishes historical/public figures & landmarks from private customer names (`NAME`), private residential addresses (`ADDRESS`), and bank-context accounts (`ACCOUNT`) (`assistant` default / `strict` toggle).
+- **Multi-Protocol Drop-in Proxy (OpenAI · Anthropic · Codex Responses · Google Gemini)**
+  - OpenAI Chat Completions: `POST /v1/chat/completions`, `GET /v1/models` (deep-scans `tool_calls[].function.arguments` and `function_call.arguments`)
+  - Anthropic Messages (Claude Code): `POST /v1/messages` (non-stream + SSE `content_block_delta` rehydration)
+  - OpenAI Responses (Codex CLI): `POST /v1/responses` (non-stream + SSE `response.output_text.delta` rehydration)
+  - Google Gemini: `POST /v1beta/models/{model}:generateContent` & `:streamGenerateContent` (non-stream + SSE rehydration)
   - Session-consistent mapping (`X-PII-Session-Id`) with TTL & LRU eviction.
   - Lossless **SSE streaming rehydration** even when LLM tokens split inside placeholders (`"⟦NA"` + `"ME_1⟧"`).
   - Three policy modes: `pseudonymize`, `redact` (`[TYPE]`), and `block` (HTTP `422` for high-risk secrets/IDs).
+- **Coding-Agent Hooks & Git Secret Scanner (`v0.2.0`)**
+  - `kotag-guard hook <claude|gemini|codex|generic>` (exits `2` on block; blocks sensitive paths like `.env`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json`, `~/.aws/credentials`, SSH/PEM keys, and env-dump commands)
+  - `kotag-guard hook-config <claude|gemini>` (copy-pasteable settings JSON)
+  - `kotag-guard scan-git` (pre-commit staged diff / file scanner; exits `1` on findings)
 - **Microsoft Presidio REST API Drop-in (`/analyze`, `/anonymize`)**
   - Plug directly into **LiteLLM**, **Dify**, or LangChain pipelines as a Korean-native replacement for English-centric Presidio containers.
 - **Zero-PII Compliance Audit Log (`/api/audit`) & Web Playground (`GET /`)**
@@ -158,6 +167,10 @@ kotag-guard serve \
 
 # Quick CLI inspection (append `--model none` for Regex-only)
 kotag-guard inspect "김민준 고객님(010-2345-6789), 신한은행 110-234-567890 환불 요청"
+
+# Coding-agent hook config (Claude Code / Gemini CLI) & pre-commit secret scan
+kotag-guard hook-config claude
+kotag-guard scan-git --staged
 ```
 
 ### 3. Docker Compose (Standalone or + Open WebUI)
@@ -239,8 +252,9 @@ flowchart LR
 | Variable | Default | Description |
 |---|---|---|
 | `KOTAG_MODEL` | `gogamza/kotag-guard-0.8b` | HF Hub repo ID, local directory, or `none` |
-| `KOTAG_REVISION` | `v1.0` | HF Hub tag/revision |
+| `KOTAG_REVISION` | `v1.0.1` | HF Hub tag/revision |
 | `KOTAG_CONTEXT_MODE` | `assistant` | `assistant` (preserve public figures) or `strict` (mask all names) |
+| `KOTAG_SECRET_POLICY` | `block` | `block` (default, blocks even in `pseudonymize`), `redact`, or `follow_mode` |
 | `KOTAG_DEVICE` | `auto` | `auto`, `cuda`, `mps`, or `cpu` |
 | `KOTAG_UPSTREAM` | `mock` | `mock` or OpenAI-compatible base URL |
 | `KOTAG_UPSTREAM_KEY` | — | Fallback Bearer key for upstream |

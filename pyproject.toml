@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kotag-guard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Open-source local Korean LLM PII security proxy & Presidio-compatible guardrails powered by Regex/Checksums + kotag-0.8B"
 readme = "README.md"
 license = {text = "Apache-2.0"}

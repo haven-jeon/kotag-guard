@@ -7,7 +7,7 @@ OpenAI·Claude·사내 LLM으로 프롬프트가 전달되기 전 로컬에서 *
 - **응답 품질을 해치지 않기 위해 위인명과 인명(고객 등)을 구분해서 지능적으로 마스킹합니다.**
 - **모델이 확률값만 출력하도록 튜닝했으며, 이 덕분에 내부적으로 토큰 출력 오류가 없어 시스템에 안정적입니다.**
 
-**2-Layer 하이브리드 탐지 엔진**: 결정적 **정규식·체크섬**(`< 1 ms`) + 공개 **[`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b) (`v1.0`)** 태거 모델(GPU `18 ms`).
+**2-Layer 하이브리드 탐지 엔진**: 결정적 **정규식·체크섬·시크릿 스캐너**(`< 1 ms`) + 공개 **[`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b) (`v1.0.1`, 비전 타워 제거 `1.5 GB`, LRU 프리픽스 캐시)** 태거 모델(GPU `18 ms`).
 
 ---
 
@@ -82,13 +82,22 @@ sequenceDiagram
 
 ## 주요 기능
 
-- **2-Layer 문맥 인식 한국어 PII 탐지 (기본 Core 7종 + 확정형 2종)**
-  - **Layer 1 (`< 1 ms`, 결정적 탐지)**: 주민등록번호(`RRN`, 날짜 검증), 카드번호(`CARD`, Luhn 체크섬), 사업자등록번호(`BIZ_REG`, 검증번호), 전화번호(`PHONE`), 이메일(`EMAIL`), 계좌번호(`ACCOUNT`), API 키(`sk-`, `hf_`, `ghp_`, `AKIA`), 사용자 `denylist`
-  - **Layer 2 (`kotag-guard-0.8B v1.0`, HF Hub 자동 다운로드)**: 문맥에 따라 위인·공인·공개 랜드마크는 통과시키고 고객 인명(`NAME`), 개인 상세 주소(`ADDRESS`), 은행 결합 계좌(`ACCOUNT`)만 선별 탐지 (`assistant` 기본 / `strict` 전환 지원)
-- **OpenAI 호환 드롭인 프록시 (`/v1/chat/completions`, `/v1/models`)**
+- **2-Layer 문맥 인식 한국어 PII 및 API 키·시크릿 유출 방어 (Core 7종 + 확정형 + 시크릿)**
+  - **Layer 1 (`< 1 ms`, 결정적 탐지)**: 주민등록번호(`RRN`, 날짜 검증), 카드번호(`CARD`, Luhn 체크섬), 사업자등록번호(`BIZ_REG`, 검증번호), 전화번호(`PHONE`), 이메일(`EMAIL`), 계좌번호(`ACCOUNT`), **API 키·시크릿**(Claude `sk-ant-*`, Gemini `AIza*`·`ya29.*`, OpenAI/Codex `sk-proj-*`·`sk-svcacct-*`·JWT, OpenRouter, xAI, Groq, Perplexity, Hugging Face, GitHub `ghp_*`·`github_pat_*`, AWS `AKIA`/`ASIA`, Slack, Stripe, npm, PyPI, DB URI 비밀번호, Auth 헤더, `.env`/JSON/YAML 문맥 할당), **PEM 개인키**(`PRIVATE_KEY`), 사용자 `denylist`
+  - **비가역 시크릿 정책 (`KOTAG_SECRET_POLICY=block`)**: `pseudonymize` 모드여도 시크릿·개인키는 즉시 차단(`HTTP 422`, `secret_providers`·`revoke_urls` 제공)하며, `follow_mode`를 명시하지 않는 한 `SessionVault`에 저장·원복하지 않음
+  - **Layer 2 (`kotag-guard-0.8B v1.0.1`, HF Hub 자동 다운로드)**: 비전 타워를 제거한 `1.5 GB` 텍스트 전용 모델(`qwen3_5_text`, 전체 `248,077` vocab 무손실 유지, LRU 멀티태스크 프리픽스 캐시, 멀티 청크 `Context:` 문맥 전파). 위인·공인·공개 랜드마크는 통과시키고 고객 인명(`NAME`), 개인 상세 주소(`ADDRESS`), 은행 결합 계좌(`ACCOUNT`)만 선별 탐지 (`assistant` 기본 / `strict` 전환 지원)
+- **멀티 프로토콜 드롭인 프록시 (OpenAI · Anthropic · Codex Responses · Google Gemini)**
+  - OpenAI Chat Completions: `POST /v1/chat/completions`, `GET /v1/models` (`tool_calls[].function.arguments`, `function_call.arguments` 딥 스캔 포함)
+  - Anthropic Messages (Claude Code): `POST /v1/messages` (비스트림 + SSE `content_block_delta` 실시간 원복)
+  - OpenAI Responses (Codex CLI): `POST /v1/responses` (비스트림 + SSE `response.output_text.delta` 실시간 원복)
+  - Google Gemini: `POST /v1beta/models/{model}:generateContent` 및 `:streamGenerateContent` (비스트림 + SSE 실시간 원복)
   - TTL 및 최대 세션 LRU 정리 기능이 내장된 세션별 가명 볼트 (`X-PII-Session-Id`)
   - 청크 경계에 걸친 가명 토큰(`"⟦NA"` + `"ME_1⟧"`)까지 무손실 **SSE 스트리밍 실시간 원복**
   - 3가지 정책 모드: `pseudonymize` (가명화→원복), `redact` (`[TYPE]` 영구 삭제), `block` (`422` 전송 차단)
+- **코딩 에이전트 훅 & Git 시크릿 스캐너 (`v0.2.0`)**
+  - `kotag-guard hook <claude|gemini|codex|generic>` (차단 시 종료 코드 `2`; `.env`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json`, `~/.aws/credentials`, SSH/PEM 키 및 환경변수 덤프 명령 차단)
+  - `kotag-guard hook-config <claude|gemini>` (설정 파일용 훅 JSON 출력)
+  - `kotag-guard scan-git` (pre-commit staged diff / 파일 스캔, 탐지 시 종료 코드 `1`)
 - **Microsoft Presidio REST API 완벽 호환 (`/analyze`, `/anonymize`)**
   - 기존 **LiteLLM**, **Dify**, LangChain 스택에서 영어 중심 Presidio 컨테이너 대신 URL만 바꿔 즉시 교체 가능
 - **제로 PII 감사 로그 (`/api/audit`) & 웹 플레이그라운드 (`GET /`)**
@@ -158,6 +167,10 @@ kotag-guard serve \
 
 # 터미널 단건 점검 (`--model none` 지정 시 Regex-only)
 kotag-guard inspect "김민준 고객님(010-2345-6789), 신한은행 110-234-567890 환불 요청"
+
+# 코딩 에이전트 훅 설정 출력 및 Git staged 시크릿 점검
+kotag-guard hook-config claude
+kotag-guard scan-git --staged
 ```
 
 ### 3. Docker Compose (단독 또는 Open WebUI 연동)
@@ -239,8 +252,9 @@ flowchart LR
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `KOTAG_MODEL` | `gogamza/kotag-guard-0.8b` | HF Hub 모델 ID, 로컬 디렉토리 또는 `none` |
-| `KOTAG_REVISION` | `v1.0` | HF Hub 태그/리비전 |
+| `KOTAG_REVISION` | `v1.0.1` | HF Hub 태그/리비전 |
 | `KOTAG_CONTEXT_MODE` | `assistant` | `assistant` (위인·공인 보존) 또는 `strict` (전체 마스킹) |
+| `KOTAG_SECRET_POLICY` | `block` | `block` (기본, 가명화 모드여도 차단), `redact`, `follow_mode` |
 | `KOTAG_DEVICE` | `auto` | `auto`, `cuda`, `mps`, `cpu` |
 | `KOTAG_UPSTREAM` | `mock` | `mock` 또는 OpenAI 호환 엔드포인트 URL |
 | `KOTAG_MODE` | `pseudonymize` | `pseudonymize`, `redact`, `block` |
