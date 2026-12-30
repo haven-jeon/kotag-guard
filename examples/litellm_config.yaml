@@ -28,3 +28,4 @@ litellm_settings:
           KR_BANK_ACCOUNT: "MASK"
           LOCATION: "MASK"
           API_KEY: "BLOCK"
+          PRIVATE_KEY: "BLOCK"

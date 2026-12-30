@@ -2,12 +2,31 @@
 
 > **Language:** English | [한국어 (README_ko.md)](README_ko.md)
 
-Intercepts prompts locally *before* they reach OpenAI, Claude, or internal LLMs — distinguishing **historical/public figures & landmarks** from **private individuals (customers, employees)** so only private PII is pseudonymized (`⟦NAME_1⟧`, `⟦ACCOUNT_1⟧`) and **streaming responses are restored in real time**.
+**Open-source Korean PII masking proxy & Microsoft Presidio Korean alternative** — drop-in LLM guardrail for **LiteLLM, Dify, Open WebUI**, and **Claude Code / Gemini CLI / Codex CLI** API key leak defense.
+
+Intercepts prompts locally *before* they reach OpenAI, Claude, Gemini, or internal LLMs — distinguishing **historical/public figures & landmarks** from **private individuals (customers, employees)** so only private PII is pseudonymized (`⟦NAME_1⟧`, `⟦ACCOUNT_1⟧`) and **streaming responses are restored in real time**.
 
 - **Preserves LLM answer quality by intelligently distinguishing public/historical figures from private customer names.**
 - **Tuned to output per-character probabilities only (zero text generation), eliminating token/formatting errors for rock-solid system stability.**
 
 **2-Layer Hybrid Engine**: deterministic **Regex + Checksums + Secret Scanner** (`< 1 ms`) + public **[`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b) (`v1.0.1`, vision-stripped `1.5 GB`, LRU prefix cache)** tagger model (GPU `18 ms`).
+
+---
+
+## Comparison: KoTag Guard vs Microsoft Presidio vs LLM Guard
+
+| Feature | **KoTag Guard (`v0.2.0`)** | **Microsoft Presidio** | **LLM Guard** |
+|---|---|---|---|
+| **Korean name & unstructured address NER** | Built-in (`kotag-guard-0.8B`, Core 7) | Limited out of the box (English/spaCy-first) | English-centric default scanners |
+| **Public vs private figure disambiguation** | **Yes** (`assistant` mode: keeps `이순신 장군`, masks `이순신 고객님`) | No (masks all matched `PERSON`) | No |
+| **Korean ID checksums (`RRN` · `BIZ_REG` · Bank)** | Built-in (`< 1 ms`, deterministic) | Requires custom recognizers | Requires custom regex |
+| **Real-time SSE streaming rehydration** | **Yes** (safe across split chunks) | Manual integration required | Batch/vault-based (no drop-in multi-protocol SSE proxy) |
+| **Multi-protocol LLM proxy** | OpenAI · Anthropic `/v1/messages` · Responses `/v1/responses` · Gemini `/v1beta/models/...` | REST API only (`/analyze`, `/anonymize`) | Library / API server |
+| **Presidio REST API drop-in** | **Yes** (`/analyze`, `/anonymize`) | Native | No |
+| **Coding-agent secret hooks & Git scanner** | **Yes** (`hook claude/gemini/codex`, `scan-git`) | No | No |
+| **License** | **Apache-2.0** (code & weights) | MIT | MIT |
+
+> Use **Microsoft Presidio** if you need broad multilingual enterprise custom recognizers outside Korean. Use **KoTag Guard** when you need a **drop-in Korean-first PII proxy / Presidio replacement** that preserves public-figure context, restores SSE streams live, and blocks coding-agent API key leaks locally.
 
 ---
 
@@ -268,7 +287,11 @@ kotag-guard scan-git --staged
 
 Exits with code `1` whenever staged diffs or files contain detected secrets or sensitive paths (without echoing raw secret values).
 
-See [examples/presidio_curl.sh](examples/presidio_curl.sh) and [examples/openai_sdk_stream.py](examples/openai_sdk_stream.py) for more examples.
+See also step-by-step recipes:
+- [LiteLLM: Replace Microsoft Presidio with KoTag Guard for Korean PII](docs/recipes/litellm-presidio-korean.md)
+- [Open WebUI: Korean PII Masking with Live SSE Restore](docs/recipes/open-webui-korean-pii.md)
+- [Dify: Korean PII Guardrails for Workflows & Chatbots](docs/recipes/dify-korean-pii.md)
+- [examples/presidio_curl.sh](examples/presidio_curl.sh) · [examples/openai_sdk_stream.py](examples/openai_sdk_stream.py)
 
 ---
 
@@ -296,6 +319,25 @@ flowchart LR
 
 - Add organization-specific terms immediately via `denylist` / `allowlist`, or fine-tune the Apache-2.0 weights ([`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b)) on domain data and swap them in directly with `--model /path/to/finetuned`.
 - Lineage: [PyKoSpacing](https://github.com/haven-jeon/PyKoSpacing) → [`gogamza/kotag-0.8b`](https://huggingface.co/gogamza/kotag-0.8b) → [`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b)
+
+---
+
+## FAQ
+
+### How can I automatically mask Korean names, addresses, and bank accounts before sending prompts to ChatGPT, Claude, or Gemini?
+Run `kotag-guard serve` locally and point your client at KoTag Guard (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, or `/v1beta/models/{model}:generateContent`). KoTag Guard replaces private Korean PII with session-consistent placeholders (`⟦NAME_1⟧`, `⟦PHONE_1⟧`, `⟦ACCOUNT_1⟧`) locally and restores them in real time inside streaming responses.
+
+### How do I replace Microsoft Presidio for Korean PII in LiteLLM or Dify without changing app code?
+KoTag Guard implements Presidio-compatible `POST /analyze` and `POST /anonymize` endpoints. Set `PRESIDIO_ANALYZER_API_BASE` and `PRESIDIO_ANONYMIZER_API_BASE` to `http://127.0.0.1:8090` in LiteLLM (see [docs/recipes/litellm-presidio-korean.md](docs/recipes/litellm-presidio-korean.md)), or call `/anonymize` from a Dify HTTP Request node (see [docs/recipes/dify-korean-pii.md](docs/recipes/dify-korean-pii.md)).
+
+### Why doesn't KoTag Guard redact historical figures or public landmarks like `이순신 장군` or `강남역`?
+The default `assistant` context mode runs `kotag-guard-0.8B` (`v1.0.1`), which distinguishes public/historical figures and landmarks from private individuals based on sentence context (`100.0%` pass-through on unseen public figures and landmarks in our 310-sample evaluation). If you need strict masking of all names and locations, set `KOTAG_CONTEXT_MODE=strict` or header `X-PII-Context-Mode: strict`.
+
+### How does KoTag Guard prevent `.env` and Claude / Gemini / Codex API key leaks?
+By default (`KOTAG_SECRET_POLICY=block`), API keys (`sk-ant-...`, `AIzaSy...`, `ya29....`, `sk-proj-...`, `sk-svcacct-...`, GitHub, AWS, JWT, DB URIs, `.env` assignments) and PEM private keys are **blocked with HTTP `422` even in `pseudonymize` mode** and are never stored in `SessionVault`. For coding agents, run `kotag-guard hook-config claude` / `gemini` to block sensitive files and env-dump commands before tool execution, and add `kotag-guard scan-git --staged` to `.git/hooks/pre-commit`.
+
+### Can I run KoTag Guard on CPU without a GPU?
+Yes. For deterministic regex/checksum PII and API key leak blocking with zero PyTorch dependencies, pass `--model none` (`< 1 ms` per request). With the full `kotag-guard-0.8B` model enabled, measured single-sentence latency is **~18 ms on GPU (NVIDIA GB10)** and **~500 ms on CPU (ARM64 Docker)**.
 
 ---
 

@@ -2,12 +2,31 @@
 
 > **언어:** [English (README.md)](README.md) | 한국어
 
-OpenAI·Claude·사내 LLM으로 프롬프트가 전달되기 전 로컬에서 **역사적 인물·공인·공개 지명**과 **고객·임직원 등 보호 대상 개인정보**를 문맥으로 구분해 고객 정보만 세션 일관 가명(`⟦NAME_1⟧`, `⟦ACCOUNT_1⟧`)으로 치환하고, **스트리밍 응답을 실시간으로 원래 값으로 복원**합니다.
+**오픈소스 한국어 개인정보(PII) 마스킹 프록시 · Microsoft Presidio 한국어 대안** — **LiteLLM · Dify · Open WebUI** 드롭인 가드레일 및 **Claude Code · Gemini CLI · Codex CLI** API 키 유출 방어 도구.
+
+OpenAI·Claude·Gemini·사내 LLM으로 프롬프트가 전달되기 전 로컬에서 **역사적 인물·공인·공개 지명**과 **고객·임직원 등 보호 대상 개인정보**를 문맥으로 구분해 고객 정보만 세션 일관 가명(`⟦NAME_1⟧`, `⟦ACCOUNT_1⟧`)으로 치환하고, **스트리밍 응답을 실시간으로 원래 값으로 복원**합니다.
 
 - **응답 품질을 해치지 않기 위해 위인명과 인명(고객 등)을 구분해서 지능적으로 마스킹합니다.**
 - **모델이 확률값만 출력하도록 튜닝했으며, 이 덕분에 내부적으로 토큰 출력 오류가 없어 시스템에 안정적입니다.**
 
 **2-Layer 하이브리드 탐지 엔진**: 결정적 **정규식·체크섬·시크릿 스캐너**(`< 1 ms`) + 공개 **[`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b) (`v1.0.1`, 비전 타워 제거 `1.5 GB`, LRU 프리픽스 캐시)** 태거 모델(GPU `18 ms`).
+
+---
+
+## 비교: KoTag Guard vs Microsoft Presidio vs LLM Guard
+
+| 기능 | **KoTag Guard (`v0.2.0`)** | **Microsoft Presidio** | **LLM Guard** |
+|---|---|---|---|
+| **한국어 인명·비정형 상세 주소 탐지** | 기본 내장 (`kotag-guard-0.8B`, Core 7종) | 기본 파이프라인 미흡 (영어/spaCy 중심) | 영어 중심 기본 스캐너 |
+| **위인·공인 vs 고객 동명이인 구분** | **지원** (`assistant` 모드: `이순신 장군` 통과, `이순신 고객님` 마스킹) | 미지원 (`PERSON` 일괄 마스킹) | 미지원 |
+| **한국형 식별자 검증 (`주민번호` · `사업자` · `계좌`)** | 기본 내장 (`< 1 ms`, 날짜·체크섬) | 별도 커스텀 Recognizer 구현 필요 | 별도 커스텀 정규식 필요 |
+| **실시간 SSE 스트리밍 복원** | **지원** (청크 분할 경계 무손실 원복) | 직접 구현 필요 | 배치/볼트 기반 (멀티 프로토콜 SSE 프록시 미제공) |
+| **멀티 프로토콜 LLM 프록시** | OpenAI · Anthropic `/v1/messages` · Responses `/v1/responses` · Gemini `/v1beta/models/...` | REST API만 제공 (`/analyze`, `/anonymize`) | 라이브러리 / API 서버 |
+| **Presidio REST API 드롭인 호환** | **지원** (`/analyze`, `/anonymize`) | 네이티브 | 미지원 |
+| **코딩 에이전트 훅 & Git 시크릿 스캐너** | **지원** (`hook claude/gemini/codex`, `scan-git`) | 미지원 | 미지원 |
+| **라이선스** | **Apache-2.0** (코드·가중치) | MIT | MIT |
+
+> 한국어 외 다양한 글로벌 언어 커스텀 Recognizer 생태계가 필요하다면 **Microsoft Presidio**가 적합합니다. 반대로 **한국어 문맥 마스킹, 위인·공개지명 보존, SSE 스트리밍 실시간 복원, 코딩 에이전트 API 키 유출 방어**가 모두 필요한 **Presidio 한국어 대안**을 찾는다면 **KoTag Guard**가 바로 교체 가능한 선택지입니다.
 
 ---
 
@@ -268,7 +287,11 @@ kotag-guard scan-git --staged
 
 staged diff나 파일에서 시크릿·민감 경로가 탐지되면 원문 노출 없이 종료 코드 `1`로 커밋을 차단합니다.
 
-추가 예제는 [examples/presidio_curl.sh](examples/presidio_curl.sh), [examples/openai_sdk_stream.py](examples/openai_sdk_stream.py)를 참고하세요.
+단계별 실전 연동 레시피:
+- [LiteLLM에서 Presidio 대신 KoTag Guard 붙여 한국어 마스킹하기](docs/recipes/litellm-presidio-korean.md)
+- [Open WebUI에 한국어 PII 마스킹 및 SSE 실시간 복원 적용하기](docs/recipes/open-webui-korean-pii.md)
+- [Dify 워크플로우·챗봇에 한국어 PII 가드레일 붙이기](docs/recipes/dify-korean-pii.md)
+- [examples/presidio_curl.sh](examples/presidio_curl.sh) · [examples/openai_sdk_stream.py](examples/openai_sdk_stream.py)
 
 ---
 
@@ -296,6 +319,25 @@ flowchart LR
 
 - 즉시 적용이 필요한 사내 용어·고유명사는 `denylist` / `allowlist`로 바로 반영할 수 있으며, 도메인 특화 탐지가 필요할 때는 Apache-2.0 오픈웨이트([`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b))를 자체 파인튜닝한 뒤 `--model /path/to/finetuned`로 교체해 사용할 수 있습니다.
 - 계보: [PyKoSpacing](https://github.com/haven-jeon/PyKoSpacing) → [`gogamza/kotag-0.8b`](https://huggingface.co/gogamza/kotag-0.8b) → [`gogamza/kotag-guard-0.8b`](https://huggingface.co/gogamza/kotag-guard-0.8b)
+
+---
+
+## 자주 묻는 질문 (FAQ)
+
+### ChatGPT·Claude·Gemini를 쓸 때 한국어 이름·주소·계좌번호를 자동으로 가릴 수 있나요?
+로컬에 `kotag-guard serve`를 띄우고 클라이언트의 엔드포인트만 KoTag Guard(`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1beta/models/{model}:generateContent`)로 연결하면 됩니다. 외부 LLM에는 세션 일관 가명(`⟦NAME_1⟧`, `⟦PHONE_1⟧`, `⟦ACCOUNT_1⟧`)만 전송하고, 스트리밍 응답에서는 원래 값으로 실시간 복원합니다.
+
+### LiteLLM이나 Dify에서 Microsoft Presidio 한국어 인식률이 낮을 때 코드 수정 없이 교체할 수 있나요?
+가능합니다. KoTag Guard는 Presidio 호환 `POST /analyze` 및 `POST /anonymize` 엔드포인트를 제공합니다. LiteLLM에서는 `PRESIDIO_ANALYZER_API_BASE`와 `PRESIDIO_ANONYMIZER_API_BASE`만 `http://127.0.0.1:8090`으로 바꾸면 되며([LiteLLM 레시피](docs/recipes/litellm-presidio-korean.md)), Dify에서는 OpenAI 호환 모델 URL 연결 또는 HTTP Request 노드로 바로 붙일 수 있습니다([Dify 레시피](docs/recipes/dify-korean-pii.md)).
+
+### "이순신 장군"이나 "강남역"처럼 일반 지식 질의에 나온 이름·지명까지 가려지지 않나요?
+기본 `assistant` 문맥 모드에서는 `kotag-guard-0.8B`(`v1.0.1`)가 문맥을 보고 역사적 인물·공인·공개 랜드마크는 통과시킵니다(미학습 개체 310건 평가 기준 위인·공개 지명 통과율 `100.0%`). 모든 인명·주소를 엄격하게 가려야 한다면 `KOTAG_CONTEXT_MODE=strict` 또는 `X-PII-Context-Mode: strict` 헤더로 전환할 수 있습니다.
+
+### Claude Code · Gemini CLI · Codex CLI에서 `.env`나 API 키 유출도 막을 수 있나요?
+네. 기본값 `KOTAG_SECRET_POLICY=block`에서는 **`pseudonymize` 모드여도** API 키(`sk-ant-...`, `AIzaSy...`, `ya29....`, `sk-proj-...`, `sk-svcacct-...`, GitHub, AWS, JWT, DB URI, `.env` 할당)와 PEM 개인키를 즉시 `HTTP 422`로 차단하며 `SessionVault`에 저장하지 않습니다. 또한 `kotag-guard hook-config claude`/`gemini`로 도구 실행 전 민감 파일·명령어를 차단하고, `kotag-guard scan-git --staged`를 `.git/hooks/pre-commit`에 넣어 커밋 유출을 막을 수 있습니다.
+
+### GPU가 없는 CPU 환경에서도 실행할 수 있나요?
+가능합니다. PyTorch 없이 정규식·체크섬·API 키 차단만 필요하다면 `--model none` 옵션으로 `< 1 ms`에 동작합니다. `kotag-guard-0.8B` 전체 모델을 켜면 단일 문장 기준 **GPU(NVIDIA GB10) `~18 ms`**, **CPU(ARM64 Docker) `~500 ms`** 수준으로 실행됩니다.
 
 ---
 
